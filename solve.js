@@ -1,5 +1,5 @@
 /*
- * Exact forward Myers with line or integer tokens. The frontier records the furthest old-text
+ * Exact forward Myers with integer tokens. The frontier records the furthest old-text
  * cursor. Each row of cursors is retained so backtracking can reconstruct
  * the exact deletion-first tie break without path objects in the hot loop.
  */
@@ -11,75 +11,48 @@ function split(text) {
   return { lines, bare };
 }
 
-function search(a, b) {
-  const n = a.length - 1, m = b.length - 1;
-  let prev = Int32Array.of(0);
-  const trace = [prev]; // the common prefix has already been removed
-  for (let d = 1; d <= n + m; d++) {
-    const row = new Int32Array(d + 1);
-
-    // The left edge has only an insertion parent. The distinct end
-    // sentinels ensure that every common run terminates before an overrun.
-    let x = prev[0];
-    if (x >= 0 && x + d <= m) {
-      let y = x + d;
-      while (a[x] === b[y]) { x++; y++; }
-      if (x === n && y === m) return traceback(trace, d, x, y);
-    } else x = -1;
-    row[0] = x;
-
-    for (let j = 1, k = 2 - d; j < d; j++, k += 2) {
-      const l = prev[j - 1];
-      const r = prev[j];
-      const del = l >= 0 && l < n ? l + 1 : -1;
-      const ins = r >= 0 && r - k <= m ? r : -1;
-      x = del >= ins ? del : ins;
-      if (x >= 0) {
-        let y = x - k;
-        while (a[x] === b[y]) { x++; y++; }
-        if (x === n && y === m) return traceback(trace, d, x, y);
+/** Flat row history; padding handles the unavailable parent on either edge. */
+function search(a,b,ax,by,ae,be,arena,moves,limit=ae-ax+be-by) {
+  const n=ae-ax,m=be-by,kGoal=n-m;
+  const aEnd=a[ae],bEnd=b[be];
+  a[ae]=-1;b[be]=-2;
+  const leftAdjust=Math.ceil((kGoal-limit)/2),rightCap=Math.floor((kGoal+limit)/2);
+  const absGoal=Math.abs(kGoal);
+  let t=arena.data,prev=1,end=3;
+  t[0]=-1;t[1]=0;t[2]=-1;
+  for(let d=1;d<=limit;d++){
+    const row=end+1;
+    end=row+d+2;
+    if(end>t.length){ const q=new Int32Array(t.length*2);q.set(t);t=arena.data=q; }
+    // A shortest script cannot take more than `limit` edits. Ignore diagonals
+    // too far from the destination to finish within that legal upper bound.
+    const lo=Math.max(0,d+leftAdjust), hi=Math.min(d,rightCap);
+    t[row+lo-1]=-1;t[row+hi+1]=-1;
+    for(let j=lo,k=2*lo-d;j<=hi;j++,k+=2){
+      const l=t[prev+j-1],r=t[prev+j];
+      const del=l>=0&&l<n?l+1:-1, ins=r>=0&&r-k<=m?r:-1;
+      let x=del>=ins?del:ins;
+      if(x>=0){
+        let y=x-k;
+        while(a[ax+x]===b[by+y]){x++;y++;}
       }
-      row[j] = x;
+      t[row+j]=x;
     }
-
-    // The right edge has only a deletion parent.
-    x = prev[d - 1];
-    if (x >= 0 && x < n) {
-      x++;
-      let y = x - d;
-      while (a[x] === b[y]) { x++; y++; }
-      if (x === n && y === m) return traceback(trace, d, x, y);
-    } else x = -1;
-    row[d] = x;
-    trace.push(row);
-    prev = row;
+    if(d>=absGoal&&((d+kGoal)&1)===0&&t[row+(d+kGoal)/2]===n){
+      let x=n,y=m,pos=moves.length+d; moves.length=pos;
+      for(let e=d;e>0;e--){
+        const k=x-y,j=(e+k)/2,l=t[prev+j-1],r=t[prev+j];
+        const del=l>=0&&l<n?l+1:-1,ins=r>=0&&r-k<=m?r:-1;
+        if(del>=ins){x=l;y=del-k;moves[--pos]=2*(ax+x)+1;}
+        else{x=r;y=r-k-1;moves[--pos]=2*(ax+x);}
+        prev-=e+1;
+      }
+      a[ae]=aEnd;b[be]=bEnd;
+      return;
+    }
+    prev=row;
   }
   throw new Error('Unreachable diff endpoint');
-}
-
-function traceback(trace, d, n, m) {
-  let x = n, y = m;
-  const moves = new Array(d);
-  for (let t = d; t > 0; t--) {
-    const k = x - y, j = (k + t) / 2;
-    const row = trace[t - 1];
-    const dx = j > 0 ? row[j - 1] : -1;
-    const ix = j < t ? row[j] : -1;
-    const del = dx >= 0 && dx < n ? dx + 1 : -1;
-    const ins = ix >= 0 && ix - k <= m ? ix : -1;
-    if (del >= ins) {
-      const yy = del - k;
-      moves[t - 1] = [dx, yy, 1];
-      x = dx;
-      y = yy;
-    } else {
-      const yy = ins - k - 1;
-      moves[t - 1] = [ins, yy, 0];
-      x = ins;
-      y = yy;
-    }
-  }
-  return moves;
 }
 
 // An anchor candidate list is an increasing chain of lines which occur exactly
@@ -89,9 +62,8 @@ function traceback(trace, d, n, m) {
 // interval covering an anchor loses, all minimal paths must go through it.
 function sketch(line) {
   const n=line.length;
-  // Deliberately a lossy cheap sketch: hash collisions ELIMINATE possible
-  // anchors, never identify two lines. Every selected pair is checked for
-  // exact string equality and ambiguous regions are solved by exact Myers.
+  // Cheap, lossy fingerprint for a lookup key. A collision only requires
+  // probing further; exact string equality decides whether lines share IDs.
   let h=n;
   if(n>0){
     h=Math.imul(h^line.charCodeAt(n>>>2), 0x9e3779b1);
@@ -101,28 +73,87 @@ function sketch(line) {
   }
   return h^(h>>>16);
 }
+function mapTokens(a,b,base,n,m,ax,by,oa,ob) {
+  const ids=new Map();
+  ax.fill(0);by.fill(0);oa.fill(0);ob.fill(0);
+  for(let i=0;i<n;i++){
+    const line=a[base+i],old=ids.get(line);
+    if(old===undefined){ids.set(line,i+1); ax[i]=i+1; oa[i+1]=i+1;}
+    else {ax[i]=old;oa[old]=-1;}
+  }
+  for(let i=0;i<m;i++){
+    const id=ids.get(b[base+i])??0;
+    by[i]=id;
+    if(id>0&&oa[id]>0)ob[id]=ob[id]===0?i+1:-1;
+  }
+  return {ax,by,oa,ob};
+}
+function tokens(a,b,base,ae,be) {
+  const n=ae-base,m=be-base;
+  let cap=16;
+  while(cap<n*2)cap*=2;
+  const index=new Int32Array(cap), key=new Int32Array(n+1), mask=cap-1;
+  const ax=new Int32Array(n+1),by=new Int32Array(m+1);
+  const oa=new Int32Array(n+1),ob=new Int32Array(n+1);
+  let probes=0;
+  for(let i=0;i<n;i++){
+    const line=a[base+i],h=sketch(line);
+    let p=h&mask,id;
+    while((id=index[p])!==0 && (key[id]!==h||a[base+id-1]!==line)){
+      if(++probes>4*(n+m))return mapTokens(a,b,base,n,m,ax,by,oa,ob);
+      p=(p+1)&mask;
+    }
+    if(!id){id=i+1;index[p]=id;key[id]=h;oa[id]=i+1;}
+    else oa[id]=-1;
+    ax[i]=id;
+  }
+  // Consecutive equal runs can reuse the old token without hashing anew.
+  // When the prediction is wrong we look up the full string normally.
+  let next=0;
+  for(let i=0;i<m;i++){
+    const line=b[base+i];
+    let id;
+    if(next<n && line===a[base+next]){
+      id=ax[next++];
+    }else{
+      const h=sketch(line);
+      let p=h&mask;
+      while((id=index[p])!==0 && (key[id]!==h||a[base+id-1]!==line)){
+        if(++probes>4*(n+m))return mapTokens(a,b,base,n,m,ax,by,oa,ob);
+        p=(p+1)&mask;
+      }
+      if(id>0&&oa[id]>0)next=id;
+    }
+    by[i]=id;
+    if(id>0&&oa[id]>0)ob[id]=ob[id]===0?i+1:-1;
+  }
+  return {ax,by,oa,ob};
+}
 function partitionRaw(a,b,base,ae,be) {
   const n=ae-base,m=be-base;
+  const {ax,by,oa,ob}=tokens(a,b,base,ae,be);
+  const arena={data:new Int32Array(4096)},patches=[];
   const fallback=()=>{
-    const map=new Map();
-    function numbered(v,len,stop){let av=new Int32Array(len+1);for(let i=0;i<len;i++){let w=v[base+i];let id=map.get(w);if(id===undefined)map.set(w,id=map.size+1);av[i]=id;}av[len]=stop;return av;}
-    return search(numbered(a,n,-3),numbered(b,m,-4));
-  }
+    let pos=0;
+    while(pos<m&&by[pos]===0)pos++;
+    if(pos===m){
+      // No line can be matched. The sole patch hunk contains all deletions
+      // and insertions independent of their interleaving in the edit script.
+      for(let j=0;j<m;j++)patches.push(0);
+      for(let j=0;j<n;j++)patches.push(2*j+1);
+    }else search(ax,by,0,0,n,m,arena,patches);
+    return patches;
+  };
   if(Math.min(n,m)<32 || n+m<200) return fallback();
-  let cap=256; while(cap < Math.max(n,m)*3 && cap<2097152)cap*=2;
-  const mask=cap-1,oa=new Int32Array(cap),ob=new Int32Array(cap);
-  const hvals=new Int32Array(n);
-  for(let i=0;i<n;i++){const t=sketch(a[base+i])&mask;hvals[i]=t;oa[t]=oa[t]===0?i+1:-1;}
-  for(let i=0;i<m;i++){const t=sketch(b[base+i])&mask;if(oa[t]>0)ob[t]=ob[t]===0?i+1:-1;}
   const tail=new Int32Array(n),prev=new Int32Array(n);
   let size=0;
   for(let i=0;i<n;i++){
-    const id=hvals[i],y=ob[id];
-    if(y<=0 || oa[id]!==i+1 || a[base+i]!==b[base+y-1])continue;
+    const id=ax[i],y=ob[id];
+    if(y<=0 || oa[id]!==i+1)continue;
     let k=size;
-    if(size && ob[hvals[tail[size-1]]]>=y){
+    if(size && ob[ax[tail[size-1]]]>=y){
       let lo=0,hi=size;
-      while(lo<hi){const mid=(lo+hi)>>>1; if(ob[hvals[tail[mid]]]<y)lo=mid+1; else hi=mid;}
+      while(lo<hi){const mid=(lo+hi)>>>1; if(ob[ax[tail[mid]]]<y)lo=mid+1; else hi=mid;}
       k=lo;
     }
     prev[i]=k?tail[k-1]:-1;
@@ -138,38 +169,31 @@ function partitionRaw(a,b,base,ae,be) {
   const sums=new Int32Array(size+1), maxAfter=new Int32Array(size+1);
   let lastx=0,lasty=0,total=0;
   for(let i=0;i<=size;i++){
-    const x=i===size?n:anchor[i], y=i===size?m:ob[hvals[x]]-1;
+    const x=i===size?n:anchor[i], y=i===size?m:ob[ax[x]]-1;
     let l=lastx,r=lasty,h=x,j=y;
-    while(l<h && r<j && a[l+base]===b[r+base]){l++;r++;}
-    while(l<h && r<j && a[h-1+base]===b[j-1+base]){h--;j--;}
+    while(l<h && r<j && ax[l]===by[r]){l++;r++;}
+    while(l<h && r<j && ax[h-1]===by[j-1]){h--;j--;}
     total+=(h-l)+(j-r)-2;
     sums[i]=total;lastx=x+1;lasty=y+1;
   }
   maxAfter[size]=sums[size];
   for(let i=size-1;i>=0;i--)maxAfter[i]=Math.max(sums[i],maxAfter[i+1]);
-  const patches=[];
-  let x0=0,y0=0, min=0;
-  function segment(x1,y1) {
-    while(x0<x1&&y0<y1&&a[x0+base]===b[y0+base]){x0++;y0++;}
-    if(x0===x1){for(let y=y0;y<y1;y++)patches.push([x0,y,0]);}
-    else if(y0===y1){for(let x=x0;x<x1;x++)patches.push([x,y0,1]);}
-    else {
-      const aa=a.slice(base+x0,base+x1+1),bb=b.slice(base+y0,base+y1+1);
-      aa[x1-x0]=-3;bb[y1-y0]=-4;
-      const p=search(aa,bb);
-      for(let i=0;i<p.length;i++){p[i][0]+=x0;p[i][1]+=y0;patches.push(p[i]);}
-    }
-    x0=x1+1;y0=y1+1;
+  let x0=0,y0=0, min=0,iprev=-1;
+  function segment(x1,y1,i) {
+    while(x0<x1&&y0<y1&&ax[x0]===by[y0]){x0++;y0++;}
+    if(x0===x1){for(let y=y0;y<y1;y++)patches.push(2*x0);}
+    else if(y0===y1){for(let x=x0;x<x1;x++)patches.push(2*x+1);}
+    else search(ax,by,x0,y0,x1,y1,arena,patches,sums[i]-(iprev===-1?0:sums[iprev])+2*(i-iprev));
+    x0=x1+1;y0=y1+1;iprev=i;
   }
   for(let i=0;i<size;i++){
-    const x=anchor[i],y=ob[hvals[x]]-1;
-    if(maxAfter[i+1]-min+2<0 && x-x0>=40)segment(x,y);
+    const x=anchor[i],y=ob[ax[x]]-1;
+    if(maxAfter[i+1]-min+2<0 && x-x0>=32)segment(x,y,i);
     if(sums[i]<min)min=sums[i];
   }
-  segment(n,m);
+  segment(n,m,size);
   return patches;
 }
-
 function addLines(out, tag, lines, bare, begin, end) {
   for (let i = begin; i < end; i++) {
     out.push(tag + lines[i] + (bare && i === lines.length - 1 ? '%\n' : '\n'));
@@ -191,8 +215,8 @@ export function run(input) {
   }
   const moves = [];
   if (ae === p || be === p) {
-    for (let i = p; i < ae; i++) moves.push([i - p, 0, 1]);
-    for (let i = p; i < be; i++) moves.push([0, i - p, 0]);
+    for (let i = p; i < ae; i++) moves.push(2*(i-p)+1);
+    for (let i = p; i < be; i++) moves.push(0);
   } else {
     const found=partitionRaw(a,b,p,ae,be);
     for (const move of found) moves.push(move);
@@ -201,8 +225,9 @@ export function run(input) {
   const changes = [];
   let deleted = 0, inserted = 0;
   let prev = null;
-  for (const [x, y, kind] of moves) {
-    const o = x + p, i = y + p;
+  for (let j=0;j<moves.length;j++) {
+    const code=moves[j],kind=code&1;
+    const o=(code >>> 1)+p, i=o+inserted-deleted;
     if (!prev || prev[0] + prev[2] !== o || prev[1] + prev[3] !== i) {
       prev = [o, i, 0, 0];
       changes.push(prev);
